@@ -1,6 +1,6 @@
 # Contributing
 
-PicoSpect is in feasibility investigation. Discuss architecture changes in issues before implementing them. Keep pull requests focused and include scope, evidence, limitations and acceptance criteria. Do not submit proprietary source or private captures.
+Picospectre is in feasibility investigation. Discuss architecture changes in issues before implementing them. Keep pull requests focused and include scope, evidence, limitations and acceptance criteria. Do not submit proprietary source or private captures.
 
 For firmware changes, report the exact build target, dependency revisions, ELF/UF2 provenance, relevant host tests and actual hardware tests separately. Hardware and electrical qualification require appropriate fixtures and explicit authorization.
 

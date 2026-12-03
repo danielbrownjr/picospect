@@ -1,6 +1,6 @@
 # Project instructions
 
-PicoSpect targets the Waveshare RP2040-GEEK. M0 is investigation only; do not implement firmware until architecture and scope are approved.
+Picospectre targets the Waveshare RP2040-GEEK. M0 is investigation only; do not implement firmware until architecture and scope are approved.
 
 - Inspect current Git state and applicable instructions before edits.
 - Keep changes scoped, dependencies pinned and evidence tied to exact revisions.

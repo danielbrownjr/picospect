@@ -1,4 +1,4 @@
-# PicoSpect
+# Picospectre
 
 An experimental advanced embedded debug and diagnostic instrument for the Waveshare RP2040-GEEK.
 
