@@ -1,0 +1,17 @@
+/build/
+/target/
+**/build/
+**/target/
+.cache/
+.venv/
+__pycache__/
+*.pyc
+*.elf
+*.uf2
+*.bin
+*.hex
+*.map
+.env
+.env.*
+AGENTS.local.md
+.DS_Store
