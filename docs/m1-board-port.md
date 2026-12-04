@@ -57,8 +57,8 @@ USB disabled, as in M0. Never flash any output of this slice.
   verify linked symbols rather than assuming retained size. Do not treat
   the offline park as physical safe-state qualification.
 - No actual USB enumeration, DAP command execution or CDC UART bridge is
-  enabled in this slice. The UART TX init is input-only; runtime DTR control
-  is not implemented here.
+  enabled in this slice. The UART bridge now has DTR-gated ownership and bounded service on
+  the USB task; runtime qualification remains pending.
 - The SWJ clock handler uses unsigned Hz directly and validates the divider.
   Accepted requests persist across disconnect and reconnect; invalid requests
   leave the prior clock unchanged. The PIO divider is updated after draining
@@ -86,3 +86,7 @@ Run `cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_pio_wait.c -o /tmp/pi
 ## M1B step 3: USB packet boundary
 
 One outstanding CMSIS-DAP transaction replaces the upstream shared rings. USB task owns endpoint submissions; DAP worker uses private request/response copies. Validate received length and worst-case reply before dispatch, reject unsupported compound/atomic commands, match/timestamp flags, JTAG/SWO/vendor extensions and active SWJ pin writes. Advertise one packet. Failed or unexpected transfers latch an endpoint fault until reset. Generation fencing discards old responses, not old target-side effects. Worker deletion, reset/suspend cancellation, watchdog concurrency and packet-wide timing remain blocking step-5 work. No claim of interoperability until native and physical qualification. Run host test with `cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_dap_packet.c -o /tmp/picospectre-dap-packet-test` and execute it.
+
+## M1B step 4: UART session ownership
+
+UART1 GP4/5 are inputs with pulls disabled outside a valid mounted, nonsuspended, DTR-asserted CDC session. The USB owner handles all CDC and UART operations; the old UART task is inert until step 5 removes it. Close releases pins before peripheral reset, discards pending session data rather than draining indefinitely, and clears DTR on suspend, unmount and mount. Resume requires a fresh DTR assertion. Valid framing is 5–8 data bits, one or two stop bits, none/odd/even parity; the provisional baud range is 1200–115200 with the autobaud sentinel excluded. Break is deliberately unsupported. At most 32 bytes in each direction per service pass; TX backpressure leaves host data buffered, RX losses/errors are counted locally with saturating counters (not yet exposed to host). The counters do not measure every lost hardware byte. Active format changes may discard queued data. TinyUSB in-flight packet retirement and watchdog concurrency remain step-5 gates; no claim of zero stale bytes or measured latency. Run `cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_uart_policy.c -o /tmp/picospectre-uart-test` and execute. Native build and physical tests are pending.
