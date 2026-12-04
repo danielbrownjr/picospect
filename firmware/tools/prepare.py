@@ -155,6 +155,63 @@ def prepare(upstream, sdk, output):
         if text.count(old) != 3:
             raise ValueError("expected three legacy clock cache sites")
         path.write_text(text.replace(old, ""), encoding="utf-8")
+        # M1B step 2: bounded synchronous PIO transactions.
+        shutil.copyfile(ROOT / "overlay/pio_wait_policy.h",
+                        stage / "include/pio_wait_policy.h")
+        patch(stage / "src/probe.c",
+              "#include \"clock_policy.h\"",
+              "#include \"clock_policy.h\"\n#include \"pio_wait_policy.h\"")
+        patch(stage / "src/probe.c",
+              "static void probe_wait_idle(void);",
+              "static bool probe_wait_idle(void);")
+        patch(stage / "src/probe.c",
+              "        probe_wait_idle();\n        pio_sm_set_clkdiv_int_frac",
+              "        if (!probe_wait_idle()) return false;\n        pio_sm_set_clkdiv_int_frac")
+        patch(stage / "src/probe.c",
+              "void probe_write_bits(uint bit_count, uint32_t data_byte) {\n    DEBUG_PINS_SET(probe_timing, DBG_PIN_WRITE);\n    pio_sm_put_blocking(pio0, PROBE_SM, fmt_probe_command(bit_count, true, CMD_WRITE));\n    pio_sm_put_blocking(pio0, PROBE_SM, data_byte);\n    probe_dump(\"Write %d bits 0x%x\\n\", bit_count, data_byte);\n    // Return immediately so we can cue up the next command whilst this one runs\n    DEBUG_PINS_CLR(probe_timing, DBG_PIN_WRITE);\n}\n\nvoid probe_hiz_clocks(uint bit_count) {\n    pio_sm_put_blocking(pio0, PROBE_SM, fmt_probe_command(bit_count, false, CMD_TURNAROUND));\n    pio_sm_put_blocking(pio0, PROBE_SM, 0);\n}\n\nuint32_t probe_read_bits(uint bit_count) {\n    DEBUG_PINS_SET(probe_timing, DBG_PIN_READ);\n    pio_sm_put_blocking(pio0, PROBE_SM, fmt_probe_command(bit_count, false, CMD_READ));\n    uint32_t data = pio_sm_get_blocking(pio0, PROBE_SM);\n    uint32_t data_shifted = data;\n    if (bit_count < 32) {\n        data_shifted = data >> (32 - bit_count);\n    }\n\n    probe_dump(\"Read %d bits 0x%x (shifted 0x%x)\\n\", bit_count, data, data_shifted);\n    DEBUG_PINS_CLR(probe_timing, DBG_PIN_READ);\n    return data_shifted;\n}\n\nstatic void probe_wait_idle() {\n    pio0->fdebug = 1u << (PIO_FDEBUG_TXSTALL_LSB + PROBE_SM);\n    while (!(pio0->fdebug & (1u << (PIO_FDEBUG_TXSTALL_LSB + PROBE_SM))))\n        ;\n}\n\nvoid probe_read_mode(void) {\n    pio_sm_put_blocking(pio0, PROBE_SM, fmt_probe_command(0, false, CMD_SKIP));\n    probe_wait_idle();\n}\n\nvoid probe_write_mode(void) {\n    pio_sm_put_blocking(pio0, PROBE_SM, fmt_probe_command(0, true, CMD_SKIP));\n    probe_wait_idle();\n}\n\n",
+              "/* Synchronous command boundary: PIO IRQ flag 0 is reserved for completion.\n * No IRQ handler is installed. Only the DAP owner touches this state machine. */\nstatic bool fault_latched;\nstatic bool ready;\nstatic void probe_release(void) {\n    if (probe.initted) {\n        pio_sm_set_enabled(pio0, PROBE_SM, false);\n        pio_sm_clear_fifos(pio0, PROBE_SM);\n        pio_interrupt_clear(pio0, 0);\n        pio_remove_program(pio0, &probe_program, probe.offset);\n        probe.initted = 0;\n    }\n    /* Disconnect the pads even when initialization failed. */\n    gpio_init(PROBE_PIN_SWCLK);\n    gpio_init(PROBE_PIN_SWDIO);\n    gpio_disable_pulls(PROBE_PIN_SWCLK);\n    gpio_disable_pulls(PROBE_PIN_SWDIO);\n    ready = false;\n}\nvoid probe_cancel(void) {\n    fault_latched = true;\n    probe_release();\n}\nbool probe_healthy(void) {\n    return probe.initted && !fault_latched;\n}\nstatic bool wait_condition(unsigned kind, uint64_t start) {\n    for (;;) {\n        if (!probe_healthy()) return false;\n        if (picospectre_wait_expired(start, time_us_64())) {\n            probe_cancel();\n            return false;\n        }\n        if ((kind == 0 && !pio_sm_is_tx_fifo_full(pio0, PROBE_SM)) ||\n            (kind == 1 && !pio_sm_is_rx_fifo_empty(pio0, PROBE_SM)) ||\n            (kind == 2 && pio_interrupt_get(pio0, 0))) return true;\n        tight_loop_contents();\n    }\n}\nstatic bool probe_wait_idle(void) {\n    if (!probe_healthy()) return false;\n    if (ready) return true;\n    if (!wait_condition(2, time_us_64())) return false;\n    ready = true;\n    return true;\n}\nstatic bool put_word(uint32_t word, uint64_t start) {\n    if (!wait_condition(0, start)) return false;\n    pio_sm_put(pio0, PROBE_SM, word);\n    return true;\n}\nstatic bool command(uint count, bool output, probe_pio_command_t cmd,\n                    bool has_data, uint32_t data, uint32_t *rx) {\n    if (!probe_healthy()) return false;\n    if (!picospectre_bit_count_valid(count, cmd == CMD_SKIP)) {\n        probe_cancel();\n        return false;\n    }\n    if (!probe_wait_idle()) return false;\n    uint64_t start = time_us_64();\n    pio_interrupt_clear(pio0, 0);\n    ready = false;\n    if (!put_word(fmt_probe_command(count, output, cmd), start)) return false;\n    if (has_data && !put_word(data, start)) return false;\n    if (rx) {\n        if (!wait_condition(1, start)) return false;\n        *rx = pio_sm_get(pio0, PROBE_SM);\n    }\n    if (!wait_condition(2, start)) return false;\n    ready = true;\n    return true;\n}\nvoid probe_write_bits(uint count, uint32_t data) {\n    (void)command(count, true, CMD_WRITE, true, data, NULL);\n}\nvoid probe_hiz_clocks(uint count) {\n    (void)command(count, false, CMD_TURNAROUND, true, 0, NULL);\n}\nuint32_t probe_read_bits(uint count) {\n    uint32_t data = 0;\n    if (!command(count, false, CMD_READ, false, 0, &data)) return 0;\n    return count < 32 ? data >> (32 - count) : data;\n}\nvoid probe_read_mode(void) {\n    (void)command(0, false, CMD_SKIP, false, 0, NULL);\n}\nvoid probe_write_mode(void) {\n    (void)command(0, true, CMD_SKIP, false, 0, NULL);\n}\n\n")
+        patch(stage / "src/probe.c",
+              "    if (!probe.initted) {\n        probe_gpio_init();",
+              "    if (!probe.initted) {\n        fault_latched = false;\n        ready = false;\n        pio_interrupt_clear(pio0, 0);\n        if (!pio_can_add_program(pio0, &probe_program)) {\n            probe_cancel();\n            return;\n        }\n        probe_gpio_init();")
+        patch(stage / "src/probe.c",
+              "        probe.initted = 1;\n",
+              "        probe.initted = 1;\n        (void)probe_wait_idle();\n")
+        patch(stage / "src/probe.c",
+              "void probe_deinit(void)\n{\n  if (probe.initted) {\n    probe_read_mode();\n    pio_sm_set_enabled(pio0, PROBE_SM, 0);\n    pio_remove_program(pio0, &probe_program, probe.offset);\n\n    probe_assert_reset(1);\t// de-assert nRESET\n    probe_gpio_deinit();\n    probe.initted = 0;\n  }\n}\n",
+              "void probe_deinit(void)\n{\n    probe_release();\n}\n")
+        patch(stage / "src/probe.pio",
+              "public get_next_cmd:\n    pull",
+              "public get_next_cmd:\n    irq set 0                    ; completion, then await next command\n    pull")
+        patch(stage / "src/probe.c",
+              "            probe_gpio_deinit();\n            return;",
+              "            probe_cancel();\n            return;")
+        patch(stage / "src/probe.h",
+              "void probe_deinit(void);",
+              "void probe_deinit(void);\nvoid probe_cancel(void); /* DAP owner only */\nbool probe_healthy(void);")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "      PORT_SWD_SETUP();\n      break;",
+              "      PORT_SWD_SETUP();\n      if (!probe_healthy()) {\n        DAP_Data.debug_port = DAP_PORT_DISABLED;\n        port = DAP_PORT_DISABLED;\n      }\n      break;")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "  SWJ_Sequence(count, request);\n  *response = DAP_OK;",
+              "  SWJ_Sequence(count, request);\n  *response = probe_healthy() ? DAP_OK : DAP_ERROR;")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "  uint32_t sequence_info;\n  uint32_t sequence_count;\n  uint32_t request_count;\n  uint32_t response_count;\n  uint32_t count;\n\n#if (DAP_SWD != 0)",
+              "  uint8_t *status = response;\n  uint32_t sequence_info;\n  uint32_t sequence_count;\n  uint32_t request_count;\n  uint32_t response_count;\n  uint32_t count;\n\n#if (DAP_SWD != 0)")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "  return ((request_count << 16) | response_count);\n}\n\n\n// Process JTAG Sequence",
+              "  if (!probe_healthy()) *status = DAP_ERROR;\n  return ((request_count << 16) | response_count);\n}\n\n\n// Process JTAG Sequence")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "  SWD_Transfer(DP_ABORT, &data);\n\n  *response = DAP_OK;",
+              "  *response = SWD_Transfer(DP_ABORT, &data) == DAP_TRANSFER_OK\n      ? DAP_OK : DAP_ERROR;")
+        patch(stage / "src/sw_dp_pio.c",
+              "  probe_debug(\"SWD_transfer\\n\");",
+              "  if (!probe_healthy()) return DAP_TRANSFER_ERROR;\n  probe_debug(\"SWD_transfer\\n\");")
+        path = stage / "src/sw_dp_pio.c"
+        text = path.read_text(encoding="utf-8")
+        old = "return ((uint8_t)ack);"
+        if text.count(old) != 3:
+            raise ValueError("expected three SWD ACK exits")
+        path.write_text(text.replace(old, "return probe_healthy() ? (uint8_t)ack : DAP_TRANSFER_ERROR;"), encoding="utf-8")
         (stage / "PICOSPECTRE-OFFLINE-ONLY.txt").write_text(
             "Compile/link inspection only. Invalid USB IDs; no USB startup. "
             "Do not flash or distribute as firmware.\n", encoding="utf-8")

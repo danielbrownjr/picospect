@@ -63,8 +63,10 @@ USB disabled, as in M0. Never flash any output of this slice.
   Accepted requests persist across disconnect and reconnect; invalid requests
   leave the prior clock unchanged. The PIO divider is updated after draining
   pending commands. A nominal effective-Hz accessor is provided for later
-  diagnostics. Fixed system clock is required. The upstream unbounded idle
-  wait remains an explicit M1B step 2 blocker; no runtime qualification yet.
+  diagnostics. Fixed system clock is required. PIO operations now use synchronous completion via reserved PIO0 IRQ flag 0,
+  with a provisional one-second command ceiling and owner-only fault teardown.
+  Explicit reconnect can recover after a fault. Cross-core USB cancellation,
+  packet-wide deadlines, and electrical behavior remain unqualified.
 - Audit/fix USB reset, suspend/unmount, task lifetime (upstream Heap1 versus
   deletion), endpoint ownership and buffered commands before enabling
   transport. Upstream PIO FIFO waits and session cancellation need bounded
@@ -76,3 +78,7 @@ USB disabled, as in M0. Never flash any output of this slice.
 
 M1 remains open. This slice establishes a compile-only board port, not
 completion of P0 or authorization to operate the instrument.
+
+## M1B step 2 checks
+
+Run `cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_pio_wait.c -o /tmp/picospectre-pio-wait-test` and execute the resulting host test. Target compile and review must verify PIO IRQ flag ownership, completion semantics, FIFO timeout, pad release and fault propagation. The one-second bound is per command, not a bound on a complete CMSIS-DAP packet. USB reset/unmount cancellation must be marshalled to the DAP owner in step 5; never call the owner-only teardown concurrently. Offline guard remains mandatory.
