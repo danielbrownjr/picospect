@@ -4,6 +4,6 @@ Picospectre is in feasibility investigation. Discuss architecture changes in iss
 
 For firmware changes, report the exact build target, dependency revisions, ELF/UF2 provenance, relevant host tests and actual hardware tests separately. Hardware and electrical qualification require appropriate fixtures and explicit authorization.
 
-Preserve third-party notices. Licensing for original and imported work must be resolved before accepting firmware contributions or distributing firmware. Do not assume the repository currently grants an open-source license.
+By submitting original contributions, you agree to license them under AGPL-3.0-or-later. Submit only material you have the right to contribute. Preserve third-party notices and identify imported material, its source, modifications and applicable license. Verify the compatibility and complete corresponding-source and notice obligations before distributing firmware.
 
 Use draft pull requests for work under review. Do not treat review or green CI as release authorization.
