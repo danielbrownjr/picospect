@@ -78,13 +78,13 @@ void tud_umount_cb(void) {
 }
 void tud_suspend_cb(bool remote_wakeup_en) {
     (void)remote_wakeup_en;
-    /* Do not recycle in-flight USB buffers on suspend. Require bus reset
-     * or deconfiguration/reconfiguration before accepting DAP work again. */
+    /* Do not recycle in-flight USB buffers on suspend. Require a USB bus reset
+     * before accepting DAP work again. */
     picospectre_dap_session_stop();
     picospectre_cdc_session_reset();
 }
 void tud_resume_cb(void) {
-    /* No automatic target re-drive. DAP requires reset/reconfiguration. */
+    /* No automatic target re-drive. DAP requires a USB bus reset. */
 }
 uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t id, hid_report_type_t type,
                                uint8_t *buf, uint16_t n) {

@@ -42,7 +42,8 @@ void dap_edpt_reset(uint8_t rhport) {
 }
 bool dap_edpt_deinit(void) { dap_edpt_reset(0); return true; }
 /* Suspend/unmount/transfer fault does not prove USB buffers retired.
- * Fence all work and keep endpoints blocked until actual class reset. */
+ * Fence work until a USB bus reset. Deconfiguration also invokes the
+ * class reset hook, but unmount fences work again before reconfiguration. */
 void picospectre_dap_session_stop(void) {
     critical_section_enter_blocking(&lock);
     ++generation;

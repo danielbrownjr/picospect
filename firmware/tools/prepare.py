@@ -8,6 +8,7 @@ import argparse
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -51,27 +52,48 @@ def patch(path, old, new):
     path.write_text(replace_once(original, old, new), encoding="utf-8")
 
 
+CDC_ACM_CAPABILITY = "CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT, 0x02,"
+
+
+def cdc_descriptor_template(header):
+    """Specialize the pinned TinyUSB template without changing the SDK checkout."""
+    match = re.search(r"^#define TUD_CDC_DESCRIPTOR\([^\n]+\n(?:[^\n]*\n)*?\n",
+                      header, flags=re.MULTILINE)
+    if not match:
+        raise ValueError("pinned TinyUSB CDC template not found")
+    template = match.group().rstrip()
+    template = replace_once(template, "TUD_CDC_DESCRIPTOR(", "PICOSPECTRE_CDC_DESCRIPTOR(")
+    template = replace_once(template, "support line request + send break",
+                            "support line coding and serial state only")
+    return replace_once(template, "CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT, 6,",
+                        CDC_ACM_CAPABILITY)
+
+
 def check_review_invariants(stage):
-    """Fail closed on regression of reviewed UART/USB ownership controls."""
+    """Check reviewed source forms. The linked artifact remains authoritative."""
     cmake = (stage / "CMakeLists.txt").read_text(encoding="utf-8")
+    # Fail closed if either command is redefined, added or invoked a second time.
     for backend in ("uart", "usb"):
-        if cmake.count(f"pico_enable_stdio_{backend}(debugprobe 0)") != 1:
-            raise ValueError(f"stdio {backend} must be disabled")
+        name = f"pico_enable_stdio_{backend}"
+        calls = re.findall(rf"\b{name}\s*\(([^)]*)\)", cmake, re.IGNORECASE)
+        if len(calls) != 1 or calls[0].split() != ["debugprobe", "0"]:
+            raise ValueError(f"stdio {backend} must have exactly one disabling call")
+    default_uart = r"\bPICO_DEFAULT_UART(?:_TX_PIN|_RX_PIN)?\b"
+    if re.search(default_uart, cmake):
+        raise ValueError("CMake must not define a default stdio UART")
     board = (stage / "boards/picospectre_geek.h").read_text(encoding="utf-8")
-    for line in board.splitlines():
-        tokens = line.split()
-        if len(tokens) >= 2 and tokens[0] == "#define" and tokens[1] in (
-                "PICO_DEFAULT_UART", "PICO_DEFAULT_UART_TX_PIN",
-                "PICO_DEFAULT_UART_RX_PIN"):
-            raise ValueError("board must not declare a default stdio UART")
+    if re.search(r"^\s*#\s*define\s+" + default_uart, board, re.MULTILINE):
+        raise ValueError("board must not declare a default stdio UART")
     main = (stage / "src/main.c").read_text(encoding="utf-8")
     if "void tud_umount_cb(void)" not in main or "tud_unmount_cb(" in main:
         raise ValueError("wrong TinyUSB unmount callback")
     if "static volatile const bool offline_only = true;" not in main:
         raise ValueError("offline guard missing")
     desc = (stage / "src/usb_descriptors.c").read_text(encoding="utf-8")
-    if "Hack in CAP_BREAK" in desc:
-        raise ValueError("unsupported CDC break capability")
+    if (desc.count(CDC_ACM_CAPABILITY) != 1
+            or desc.count("PICOSPECTRE_CDC_DESCRIPTOR(ITF_NUM_CDC_COM,") != 1
+            or desc.count("uint8_t const desc_configuration[]") != 1):
+        raise ValueError("CDC ACM descriptor must advertise line coding only")
 
 
 def prepare(upstream, sdk, output):
@@ -265,8 +287,15 @@ def prepare(upstream, sdk, output):
         patch(stage / "CMakeLists.txt",
               "pico_set_binary_type(debugprobe copy_to_ram)",
               "pico_enable_stdio_uart(debugprobe 0)\npico_enable_stdio_usb(debugprobe 0)\n\npico_set_binary_type(debugprobe copy_to_ram)")
-        # I-09: retain TinyUSB's standard line-coding capability, not SEND_BREAK.
-        patch(stage / "src/usb_descriptors.c",
+        # I-09: specialize the pinned TinyUSB CDC template at compile time.
+        desc = stage / "src/usb_descriptors.c"
+        tinyusb_usbd = sdk / LOCK["tinyusb"]["path"] / "src/device/usbd.h"
+        cdc_template = cdc_descriptor_template(tinyusb_usbd.read_text(encoding="utf-8"))
+        patch(desc, "uint8_t desc_configuration[] =", cdc_template +
+              "\n\nuint8_t const desc_configuration[] =")
+        patch(desc, "TUD_CDC_DESCRIPTOR(ITF_NUM_CDC_COM,",
+              "PICOSPECTRE_CDC_DESCRIPTOR(ITF_NUM_CDC_COM,")
+        patch(desc,
               "  /* Hack in CAP_BREAK support */\n  desc_configuration[CONFIG_TOTAL_LEN - TUD_RPI_RESET_DESC_LEN - TUD_CDC_DESC_LEN + 8 + 9 + 5 + 5 + 4 - 1] = 0x6;\n", "")
         # Generated-tree invariants checked before publishing staging output.
         check_review_invariants(stage)
