@@ -130,6 +130,16 @@ def prepare(upstream, sdk, output):
                         stage / "include/board_picospectre_config.h")
         shutil.copyfile(ROOT / "overlay/clock_policy.h",
                         stage / "include/clock_policy.h")
+        shutil.copyfile(ROOT / "overlay/lcd_dashboard.h", stage / "include/lcd_dashboard.h")
+        shutil.copyfile(ROOT / "overlay/lcd_dashboard.c", stage / "src/lcd_dashboard.c")
+        # Compile the isolated display module for this target without giving it
+        # an entry point or linking it into the parked transport firmware.
+        patch(stage / "CMakeLists.txt", "pico_add_extra_outputs(debugprobe)",
+              "pico_add_extra_outputs(debugprobe)\n\n"
+              "add_library(picospectre_dashboard STATIC src/lcd_dashboard.c)\n"
+              "target_include_directories(picospectre_dashboard PRIVATE include)\n"
+              "target_compile_options(picospectre_dashboard PRIVATE "
+              "-Wall -Wextra -Werror -fstack-usage)")
         patch(stage / "include/board_config.h",
               "#if defined(RASPBERRYPI_DEBUG_PROBE)",
               '#if defined(PICOSPECTRE_GEEK)\n#include "board_picospectre_config.h"\n#elif defined(RASPBERRYPI_DEBUG_PROBE)')
