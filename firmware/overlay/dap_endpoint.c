@@ -1,11 +1,13 @@
 /* Picospectre M1B: single outstanding transaction, USB-owner endpoint API.
  * The DAP worker receives a private copy; no ring overwrite or stale tail.
- * Session teardown/worker lifetime is still a step-5 gate.
+ * Persistent worker acknowledges cancellation before a new session.
  * No USB execution is authorized while the offline guard is present. */
 #include "tusb_edpt_handler.h"
 #include "DAP.h"
 #include "dap_packet_policy.h"
 #include "pico/critical_section.h"
+#include "session_policy.h"
+#include "probe.h"
 #include <string.h>
 
 _Static_assert(DAP_PACKET_SIZE == PS_PACKET_SIZE, "packet size mismatch");
@@ -13,7 +15,9 @@ static critical_section_t lock;
 static bool initialized;
 static bool opened, rx_pending, request_ready, worker_busy, response_ready, tx_pending;
 static bool endpoint_fault;
-static uint32_t generation;
+static uint32_t generation, acknowledged, worker_epoch;
+static uint64_t packet_start;
+static bool executing;
 static uint8_t port, out_ep, in_ep;
 static uint8_t rx[PS_PACKET_SIZE], tx[PS_PACKET_SIZE];
 static uint16_t rx_len, tx_len;
@@ -32,17 +36,35 @@ void dap_edpt_reset(uint8_t rhport) {
     ++generation;
     opened = rx_pending = request_ready = response_ready = tx_pending = false;
     endpoint_fault = false;
-    /* worker_busy is NOT cleared: old work may still be running.
-     * Step 5 must quiesce the worker rather than deleting it. */
+    /* Hardware reset retires endpoint transfers; worker still owns PIO.
+     * Do not clear worker_busy or acknowledge the generation here. */
     critical_section_exit(&lock);
 }
 bool dap_edpt_deinit(void) { dap_edpt_reset(0); return true; }
+/* Suspend/unmount/transfer fault does not prove USB buffers retired.
+ * Fence all work and keep endpoints blocked until actual class reset. */
+void picospectre_dap_session_stop(void) {
+    critical_section_enter_blocking(&lock);
+    ++generation;
+    endpoint_fault = true;
+    request_ready = response_ready = false;
+    critical_section_exit(&lock);
+}
+/* Called ONLY by the DAP owner from PIO operations. */
+bool picospectre_dap_cancelled(void) {
+    bool cancel;
+    critical_section_enter_blocking(&lock);
+    cancel = ps_session_cancelled(executing, worker_epoch, generation,
+                                  endpoint_fault, packet_start, time_us_64());
+    critical_section_exit(&lock);
+    return cancel;
+}
 
 /* USB task only; never submit from the worker, never hold lock during USB API. */
 void picospectre_dap_usb_service(void) {
     bool send = false, receive = false;
     critical_section_enter_blocking(&lock);
-    if (opened && !endpoint_fault) {
+    if (opened && !endpoint_fault && acknowledged == generation) {
         if (response_ready && !tx_pending) {
             tx_pending = true; send = true;
         } else if (!rx_pending && !request_ready && !worker_busy &&
@@ -57,6 +79,7 @@ void picospectre_dap_usb_service(void) {
         if (!ok) {
             critical_section_enter_blocking(&lock);
             endpoint_fault = true;
+            ++generation;
             rx_pending = tx_pending = false;
             critical_section_exit(&lock);
         }
@@ -105,21 +128,37 @@ bool dap_edpt_xfer_cb(uint8_t rhport, uint8_t ep, xfer_result_t result, uint32_t
             } else endpoint_fault = true;
         } else endpoint_fault = true;
     }
+    if (endpoint_fault && opened) {
+        ++generation;
+        request_ready = response_ready = false;
+    }
     critical_section_exit(&lock);
     return accepted;
 }
 void dap_thread(void *ptr) {
     (void)ptr;
     uint8_t request[PS_PACKET_SIZE], response[PS_PACKET_SIZE];
+    DAP_Setup();
     for (;;) {
         uint32_t epoch = 0;
         uint16_t n = 0;
         critical_section_enter_blocking(&lock);
+        if (acknowledged != generation) {
+            uint32_t retiring = generation;
+            critical_section_exit(&lock);
+            probe_cancel();
+            DAP_Setup();
+            critical_section_enter_blocking(&lock);
+            acknowledged = retiring;
+            critical_section_exit(&lock);
+            continue;
+        }
         if (opened && !endpoint_fault && request_ready && !worker_busy) {
             n = rx_len; epoch = generation;
             memset(request, 0, sizeof(request));
             memcpy(request, rx, n);
             request_ready = false; worker_busy = true;
+            executing = true; worker_epoch = epoch; packet_start = time_us_64();
         }
         critical_section_exit(&lock);
         if (!n) { vTaskDelay(1); continue; }
@@ -132,7 +171,13 @@ void dap_thread(void *ptr) {
                 response[0] = ID_DAP_Invalid; len = 1;
             }
         }
+        if (picospectre_dap_cancelled()) {
+            probe_cancel();
+            DAP_Setup();
+            response[0] = ID_DAP_Invalid; len = 1;
+        }
         critical_section_enter_blocking(&lock);
+        executing = false;
         worker_busy = false;
         if (opened && !endpoint_fault && epoch == generation) {
             memcpy(tx, response, len); tx_len = (uint16_t)len; response_ready = true;

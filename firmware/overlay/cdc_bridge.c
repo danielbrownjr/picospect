@@ -10,7 +10,6 @@
 #include "probe_config.h"
 #include "uart_policy.h"
 
-TaskHandle_t uart_taskhandle; /* compatibility until step 5 removes old lifecycle */
 static ps_uart_format format = {PROBE_UART_BAUDRATE, 0, 0, 8};
 static bool format_valid = true, dtr, active;
 static uint32_t rx_dropped, rx_error_events, tx_discard_events, break_rejected;
@@ -107,13 +106,6 @@ bool cdc_task(void) {
         hw->dr = (uint8_t)byte;
     }
     return false;
-}
-
-/* Old task creation/suspension/deletion will be removed in step 5.
- * Until then this compatibility worker is deliberately inert. */
-void cdc_thread(void *ptr) {
-    (void)ptr;
-    for (;;) vTaskDelay(1);
 }
 
 void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding) {

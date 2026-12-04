@@ -1,0 +1,114 @@
+/* Picospectre persistent transport owners. Compile-only candidate. */
+#include "FreeRTOS.h"
+#include "task.h"
+#include <pico/stdlib.h>
+#include "tusb.h"
+#include "probe_config.h"
+#include "probe.h"
+#include "cdc_uart.h"
+#include "get_serial.h"
+#include "tusb_edpt_handler.h"
+#include "DAP.h"
+#if PICO_SDK_VERSION_MAJOR >= 2
+#include "bsp/board_api.h"
+#else
+#include "bsp/board.h"
+#endif
+#include <string.h>
+
+TaskHandle_t dap_taskhandle, tud_taskhandle;
+static volatile const bool offline_only = true;
+static bool mounted_seen;
+
+static void park(void) {
+    const uint pins[] = {2,3,4,5};
+    for (unsigned i=0; i<4; ++i) {
+        gpio_init(pins[i]);
+        gpio_set_dir(pins[i], GPIO_IN);
+        gpio_disable_pulls(pins[i]);
+    }
+    for (;;) tight_loop_contents();
+}
+static void usb_thread(void *arg) {
+    (void)arg;
+    /* USB stack initialization and every task-context USB API share owner. */
+    if (!tusb_init()) park();
+    for (;;) {
+        tud_task_ext(0, false);
+        if (mounted_seen && !tud_mounted()) {
+            mounted_seen = false;
+            picospectre_dap_session_stop();
+            picospectre_cdc_session_reset();
+        }
+        if (tud_mounted() && !tud_suspended())
+            picospectre_dap_usb_service();
+        cdc_task();
+        vTaskDelay(1);
+    }
+}
+int main(void) {
+    if (offline_only) park();
+    bi_decl_config();
+    board_init();
+    usb_serial_init();
+    cdc_uart_init();
+    dap_edpt_init();
+    /* No task can run before the scheduler starts and affinities are set.
+     * Allocation failure cannot attach USB. Two persistent workers only. */
+    if (xTaskCreate(dap_thread, "DAP", 1024, NULL,
+                    tskIDLE_PRIORITY+1, &dap_taskhandle) != pdPASS) park();
+    if (xTaskCreate(usb_thread, "USB", 1024, NULL,
+                    tskIDLE_PRIORITY+2, &tud_taskhandle) != pdPASS) park();
+#if configNUMBER_OF_CORES > 1
+    vTaskCoreAffinitySet(dap_taskhandle, 1u << 1);
+    vTaskCoreAffinitySet(tud_taskhandle, 1u << 0);
+#endif
+    vTaskStartScheduler();
+    park();
+    return 0;
+}
+void tud_mount_cb(void) {
+    mounted_seen = true;
+    picospectre_cdc_session_reset();
+}
+void tud_unmount_cb(void) {
+    mounted_seen = false;
+    picospectre_dap_session_stop();
+    picospectre_cdc_session_reset();
+}
+void tud_suspend_cb(bool remote_wakeup_en) {
+    (void)remote_wakeup_en;
+    /* Do not recycle in-flight USB buffers on suspend. Require bus reset
+     * or deconfiguration/reconfiguration before accepting DAP work again. */
+    picospectre_dap_session_stop();
+    picospectre_cdc_session_reset();
+}
+void tud_resume_cb(void) {
+    /* No automatic target re-drive. DAP requires reset/reconfiguration. */
+}
+uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t id, hid_report_type_t type,
+                               uint8_t *buf, uint16_t n) {
+    (void)itf; (void)id; (void)type; (void)buf; (void)n; return 0;
+}
+void tud_hid_set_report_cb(uint8_t itf, uint8_t id, hid_report_type_t type,
+                           uint8_t const *buf, uint16_t n) {
+    (void)itf; (void)id; (void)type; (void)buf; (void)n;
+}
+extern uint8_t const desc_ms_os_20[];
+bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
+                                tusb_control_request_t const *request) {
+    if (stage != CONTROL_STAGE_SETUP) return true;
+    if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR ||
+        request->bRequest != 1 || request->wIndex != 7) return false;
+    uint16_t total_len;
+    memcpy(&total_len, desc_ms_os_20+8, 2);
+    return tud_control_xfer(rhport, request, (void*)desc_ms_os_20, total_len);
+}
+void vApplicationTickHook(void) {}
+void vApplicationStackOverflowHook(TaskHandle_t task, char *name) {
+    (void)task; (void)name;
+    /* Runtime fault/reset watchdog policy remains a qualification gate.
+     * Do not manipulate DAP-owned hardware from this hook. */
+    panic("transport stack overflow");
+}
+void vApplicationMallocFailedHook(void) { panic("transport allocation failed"); }

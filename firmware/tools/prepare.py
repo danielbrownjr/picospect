@@ -99,22 +99,10 @@ def prepare(upstream, sdk, output):
               ".idProduct          = 0x0000, // invalid: offline build only")
         patch(stage / "src/usb_descriptors.c", '"Raspberry Pi", // 1: Manufacturer',
               '"Picospectre", // 1: Manufacturer')
-        # Retain all upstream code for link inspection, but fail closed before
-        # board_init, UART mux, DAP setup, USB attach or task creation.
-        patch(stage / "src/main.c", "int main(void) {",
-              "static volatile const bool offline_only = true;\n"
-              "int main(void) {\n"
-              "    if (offline_only) {\n"
-              "        const uint pins[] = {2, 3, 4, 5};\n"
-              "        for (uint i = 0; i < 4; ++i) {\n"
-              "            gpio_init(pins[i]);\n"
-              "            gpio_set_dir(pins[i], GPIO_IN);\n"
-              "            gpio_disable_pulls(pins[i]);\n"
-              "        }\n"
-              "        for (;;) tight_loop_contents();\n"
-              "    }")
-        # Remove default stdio UART ownership from even the non-executed path.
-        patch(stage / "src/main.c", "    stdio_uart_init();\n", "")
+        # Step 5: replace main, preserving upstream notices and offline park.
+        patch(stage / "src/main.c",
+              "#include \"FreeRTOS.h\"\n#include \"task.h\"\n\n#include <pico/stdlib.h>\n#include <stdio.h>\n#include <string.h>\n\n#if PICO_SDK_VERSION_MAJOR >= 2\n#include \"bsp/board_api.h\"\n#else\n#include \"bsp/board.h\"\n#endif\n#include \"tusb.h\"\n\n#include \"probe_config.h\"\n#include \"probe.h\"\n#include \"cdc_uart.h\"\n#include \"autobaud.h\"\n#include \"get_serial.h\"\n#include \"tusb_edpt_handler.h\"\n#include \"DAP.h\"\n#include \"hardware/structs/usb.h\"\n\n// UART0 for debugprobe debug\n// UART1 for debugprobe to target device\n\nstatic uint8_t TxDataBuffer[CFG_TUD_HID_EP_BUFSIZE];\nstatic uint8_t RxDataBuffer[CFG_TUD_HID_EP_BUFSIZE];\n\n#define THREADED 1\n\n#define UART_TASK_PRIO (tskIDLE_PRIORITY + 3)\n#define TUD_TASK_PRIO  (tskIDLE_PRIORITY + 2)\n#define DAP_TASK_PRIO  (tskIDLE_PRIORITY + 1)\n\n#define AUTOBAUD_TASK_PRIO  (tskIDLE_PRIORITY + 1)\n\nTaskHandle_t dap_taskhandle, tud_taskhandle, mon_taskhandle;\n\nstatic int was_configured;\n\nvoid dev_mon(void *ptr)\n{\n    uint32_t sof[3];\n    int i = 0;\n    TickType_t wake;\n    wake = xTaskGetTickCount();\n    do {\n        /* ~5 SOF events per tick */\n        xTaskDelayUntil(&wake, 100);\n        if (tud_connected() && !tud_suspended()) {\n            sof[i++] = usb_hw->sof_rd & USB_SOF_RD_BITS;\n            i = i % 3;\n        } else {\n            for (i = 0; i < 3; i++)\n                sof[i] = 0;\n        }\n        if ((sof[0] | sof[1] | sof[2]) != 0) {\n            if ((sof[0] == sof[1]) && (sof[1] == sof[2])) {\n                probe_info(\"Watchdog timeout! Resetting USBD\\n\");\n                /* uh oh, signal disconnect (implicitly resets the controller) */\n                tud_deinit(0);\n                /* Make sure the port got the message */\n                xTaskDelayUntil(&wake, 1);\n                tud_init(0);\n            }\n        }\n    } while (1);\n}\n\nvoid tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr)\n{\n  (void) rhport;\n  (void) eventid;\n  BaseType_t blah;\n  if (in_isr) {\n    xTaskNotifyFromISR(tud_taskhandle, 0, 0, &blah);\n  } else {\n    xTaskNotify(tud_taskhandle, 0, 0);\n  }\n}\n\nvoid tud_unmount_cb(void);\n\nvoid usb_thread(void *ptr)\n{\n  uint32_t cmd;\n#ifdef PROBE_USB_CONNECTED_LED\n    gpio_init(PROBE_USB_CONNECTED_LED);\n    gpio_set_dir(PROBE_USB_CONNECTED_LED, GPIO_OUT);\n#endif\n    TickType_t wake;\n    wake = xTaskGetTickCount();\n    do {\n        tud_task();\n#ifdef PROBE_USB_CONNECTED_LED\n        if (!gpio_get(PROBE_USB_CONNECTED_LED) && tud_ready())\n            gpio_put(PROBE_USB_CONNECTED_LED, 1);\n        else\n            gpio_put(PROBE_USB_CONNECTED_LED, 0);\n#endif\n        // implied bus-reset detection\n        if (!tud_connected() && was_configured)\n            tud_unmount_cb();\n\n        // If suspended or disconnected, unconditional delay for 1ms (20 ticks)\n        if (tud_suspended() || !tud_connected())\n            xTaskDelayUntil(&wake, 20);\n        // Go to sleep if nothing to do\n        else if (!tud_task_event_ready())\n          xTaskNotifyWait(0, 0xFFFFFFFFu, &cmd, 1);\n\n    } while (1);\n}\n\n// Workaround API change in 0.13\n#if (TUSB_VERSION_MAJOR == 0) && (TUSB_VERSION_MINOR <= 12)\n#define tud_vendor_flush(x) ((void)0)\n#endif\n\nint main(void) {\n    // Declare pins in binary information\n    bi_decl_config();\n\n    board_init();\n    usb_serial_init();\n    cdc_uart_init();\n    tusb_init();\n    stdio_uart_init();\n\n    DAP_Setup();\n\n    probe_info(\"Welcome to debugprobe!\\n\");\n\n    if (THREADED) {\n        xTaskCreate(usb_thread, \"TUD\", configMINIMAL_STACK_SIZE, NULL, TUD_TASK_PRIO, &tud_taskhandle);\n#if (configNUMBER_OF_CORES > 1)\n        vTaskCoreAffinitySet(tud_taskhandle, (1 << 0));\n#endif\n#if PICO_RP2040\n        xTaskCreate(dev_mon, \"WDOG\", configMINIMAL_STACK_SIZE, NULL, TUD_TASK_PRIO, &mon_taskhandle);\n#if (configNUMBER_OF_CORES > 1)\n        vTaskCoreAffinitySet(mon_taskhandle, (1 << 0));\n#endif\n#endif\n        vTaskStartScheduler();\n    }\n\n    while (!THREADED) {\n        tud_task();\n        cdc_task();\n\n#if (PROBE_DEBUG_PROTOCOL == PROTO_DAP_V2)\n        if (tud_vendor_available()) {\n            uint32_t resp_len;\n            tud_vendor_read(RxDataBuffer, sizeof(RxDataBuffer));\n            resp_len = DAP_ProcessCommand(RxDataBuffer, TxDataBuffer);\n            tud_vendor_write(TxDataBuffer, resp_len);\n        }\n#endif\n    }\n\n    return 0;\n}\n\nuint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen)\n{\n  // TODO not Implemented\n  (void) itf;\n  (void) report_id;\n  (void) report_type;\n  (void) buffer;\n  (void) reqlen;\n\n  return 0;\n}\n\nvoid tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const* RxDataBuffer, uint16_t bufsize)\n{\n  uint32_t response_size = TU_MIN(CFG_TUD_HID_EP_BUFSIZE, bufsize);\n\n  // This doesn't use multiple report and report ID\n  (void) itf;\n  (void) report_id;\n  (void) report_type;\n\n  DAP_ProcessCommand(RxDataBuffer, TxDataBuffer);\n\n  tud_hid_report(0, TxDataBuffer, response_size);\n}\n\n#if (PROBE_DEBUG_PROTOCOL == PROTO_DAP_V2)\nextern uint8_t const desc_ms_os_20[];\n\nbool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const * request)\n{\n  // nothing to with DATA & ACK stage\n  if (stage != CONTROL_STAGE_SETUP) return true;\n\n  switch (request->bmRequestType_bit.type)\n  {\n    case TUSB_REQ_TYPE_VENDOR:\n      switch (request->bRequest)\n      {\n        case 1:\n          if ( request->wIndex == 7 )\n          {\n            // Get Microsoft OS 2.0 compatible descriptor\n            uint16_t total_len;\n            memcpy(&total_len, desc_ms_os_20+8, 2);\n\n            return tud_control_xfer(rhport, request, (void*) desc_ms_os_20, total_len);\n          }else\n          {\n            return false;\n          }\n\n        default: break;\n      }\n    break;\n    default: break;\n  }\n\n  // stall unknown request\n  return false;\n}\n#endif\n\nvoid tud_suspend_cb(bool remote_wakeup_en)\n{\n  probe_info(\"Suspended\\n\");\n  /* Were we actually configured? If not, threads don't exist */\n  if (was_configured) {\n\t  vTaskSuspend(uart_taskhandle);\n\t  vTaskSuspend(dap_taskhandle);\n    if (autobaud_running)\n      autobaud_wait_stop();\n    vTaskSuspend(autobaud_taskhandle);\n  }\n  /* slow down clk_sys for power saving ? */\n}\n\nvoid tud_resume_cb(void)\n{\n  probe_info(\"Resumed\\n\");\n  if (was_configured) {\n    vTaskResume(uart_taskhandle);\n    vTaskResume(dap_taskhandle);\n    vTaskResume(autobaud_taskhandle);\n  }\n}\n\nvoid tud_unmount_cb(void)\n{\n  probe_info(\"Disconnected/reset\\n\");\n  vTaskSuspend(uart_taskhandle);\n  vTaskSuspend(dap_taskhandle);\n  vTaskDelete(uart_taskhandle);\n  vTaskDelete(dap_taskhandle);\n  if (autobaud_running)\n    autobaud_wait_stop();\n  vTaskSuspend(autobaud_taskhandle);\n  vTaskDelete(autobaud_taskhandle);\n  was_configured = 0;\n}\n\nvoid tud_mount_cb(void)\n{\n  probe_info(\"Connected, Configured: %d\\n\", !!was_configured);\n  if (!was_configured) {\n    /* UART needs to preempt USB as if we don't, characters get lost */\n    xTaskCreate(cdc_thread, \"UART\", configMINIMAL_STACK_SIZE, NULL, UART_TASK_PRIO, &uart_taskhandle);\n    /* Lowest priority thread is debug - need to shuffle buffers before we can toggle swd... */\n    xTaskCreate(dap_thread, \"DAP\", configMINIMAL_STACK_SIZE, NULL, DAP_TASK_PRIO, &dap_taskhandle);\n    /* Autobaud detection using PIO as a frequency counter */\n    xTaskCreate(autobaud_thread, \"ABR\", configMINIMAL_STACK_SIZE, NULL, AUTOBAUD_TASK_PRIO, &autobaud_taskhandle);\n#if(configNUMBER_OF_CORES > 1)\n    vTaskCoreAffinitySet(autobaud_taskhandle, (1 << 1));\n    vTaskCoreAffinitySet(dap_taskhandle, (1 << 1));\n    vTaskCoreAffinitySet(uart_taskhandle, (1 << 0));\n#endif\n    was_configured = 1;\n  }\n}\n\nvoid vApplicationTickHook (void)\n{\n};\n\nvoid vApplicationStackOverflowHook(TaskHandle_t Task, char *pcTaskName)\n{\n  panic(\"stack overflow (not the helpful kind) for %s\\n\", *pcTaskName);\n}\n\nvoid vApplicationMallocFailedHook(void)\n{\n  panic(\"Malloc Failed\\n\");\n};\n",
+              (ROOT / "overlay/transport_main.c").read_text(encoding="utf-8"))
         # Step 4: replace CDC implementation, preserving upstream notices.
         shutil.copyfile(ROOT / "overlay/uart_policy.h",
                         stage / "include/uart_policy.h")
@@ -217,25 +205,39 @@ def prepare(upstream, sdk, output):
         patch(stage / "src/tusb_edpt_handler.h",
               "void dap_thread(void *ptr);",
               "void dap_thread(void *ptr);\nvoid picospectre_dap_usb_service(void);")
-        patch(stage / "src/main.c",
-              "        tud_task();\n#ifdef PROBE_USB_CONNECTED_LED",
-              "        tud_task();\n        picospectre_dap_usb_service();\n#ifdef PROBE_USB_CONNECTED_LED")
         patch(stage / "include/DAP_config.h",
               "#define DAP_PACKET_COUNT        8U",
               "#define DAP_PACKET_COUNT        1U")
-        # All CDC bridge servicing and session changes belong to USB owner.
-        patch(stage / "src/main.c",
-              "        picospectre_dap_usb_service();",
-              "        picospectre_dap_usb_service();\n        cdc_task();")
-        patch(stage / "src/main.c",
-              "void tud_suspend_cb(bool remote_wakeup_en)\n{",
-              "void tud_suspend_cb(bool remote_wakeup_en)\n{\n  picospectre_cdc_session_reset();")
-        patch(stage / "src/main.c",
-              "void tud_unmount_cb(void)\n{",
-              "void tud_unmount_cb(void)\n{\n  picospectre_cdc_session_reset();")
-        patch(stage / "src/main.c",
-              "void tud_mount_cb(void)\n{",
-              "void tud_mount_cb(void)\n{\n  picospectre_cdc_session_reset();")
+        # Persistent owner cancellation and truthful protocol capabilities.
+        patch(stage / "src/tusb_edpt_handler.h",
+              "void picospectre_dap_usb_service(void);",
+              "void picospectre_dap_usb_service(void);\nvoid picospectre_dap_session_stop(void);\nbool picospectre_dap_cancelled(void);")
+        patch(stage / "src/probe.c",
+              "#include \"pio_wait_policy.h\"",
+              "#include \"pio_wait_policy.h\"\n#include \"tusb_edpt_handler.h\"")
+        patch(stage / "src/probe.c",
+              "        if (!probe_healthy()) return false;\n        if (picospectre_wait_expired",
+              "        if (!probe_healthy()) return false;\n        if (picospectre_dap_cancelled()) { probe_cancel(); return false; }\n        if (picospectre_wait_expired")
+        patch(stage / "src/probe.c",
+              "    if (!probe_healthy()) return false;\n    if (!picospectre_bit_count_valid",
+              "    if (!probe_healthy()) return false;\n    if (picospectre_dap_cancelled()) { probe_cancel(); return false; }\n    if (!picospectre_bit_count_valid")
+        patch(stage / "src/probe.c",
+              "        fault_latched = false;\n        ready = false;",
+              "        fault_latched = false;\n        ready = false;\n        if (picospectre_dap_cancelled()) { probe_cancel(); return; }")
+        patch(stage / "src/probe.c",
+              "    if (probe.initted && div != swclk_divider) {",
+              "    if (picospectre_dap_cancelled()) { probe_cancel(); return false; }\n    if (probe.initted && div != swclk_divider) {")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "/* Atomic Commands  */     (1U << 4)       |",
+              "/* Atomic commands disabled */ 0U |")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "info[0] = DAP_PACKET_COUNT - 2; // HACK to avoid ring buffer fullness",
+              "info[0] = DAP_PACKET_COUNT;")
+        patch(stage / "include/DAP_config.h",
+              "#define TIMESTAMP_CLOCK         1000000U      ///< Timestamp clock in Hz (0 = timestamps not supported).",
+              "#define TIMESTAMP_CLOCK 0U /* timestamp requests not supported in M1 */")
+        shutil.copyfile(ROOT / "overlay/session_policy.h",
+                        stage / "include/session_policy.h")
         (stage / "PICOSPECTRE-OFFLINE-ONLY.txt").write_text(
             "Compile/link inspection only. Invalid USB IDs; no USB startup. "
             "Do not flash or distribute as firmware.\n", encoding="utf-8")
