@@ -1,0 +1,75 @@
+# M1A: pinned GEEK board and offline build port
+
+Status: source candidate for independent review and offline target compilation.
+Not runtime firmware; not authorized for flashing.
+
+## Foundation
+
+Use the pinned Debug Probe C reference selected by M0. See
+[dependency manifest](../firmware/dependencies.json) for exact commits.
+No upstream source or dependency checkout is mutated: the preparation tool
+archives committed source into a new directory and applies exact-match edits.
+It fails closed on wrong revisions, dirty dependencies, existing outputs or
+unexpected source anchors. Original upstream notices remain in the generated
+tree; do not distribute that tree or its binaries before the full license
+inventory and product license are resolved. See
+[third-party provenance](third-party-provenance.md).
+
+The dedicated SDK board describes the RP2040 (not RP2350), 12 MHz crystal and
+4 MiB flash. SWD uses GP2/3, UART1 GP4/5, SPI0 SD GP18/19/20/23, I2C0 GP28/29.
+No default activity LED or SMPS pin. LCD GP8–12 and GP25 are reserved; no
+target reset or voltage-reference pin is assigned. No target supply claim.
+
+## Offline preparation and validation
+
+Requires existing Python 3.12+, Git, CMake, Ninja, and the M0 ARM toolchain.
+Use clean, already-present checkouts at the exact manifest revisions including
+the initialized FreeRTOS and TinyUSB submodules. The tool does not clone,
+install, flash, start a USB stack, or communicate with devices.
+
+From the repository root:
+
+```sh
+python3 -m unittest discover -s firmware/tests -p 'test_*.py'
+cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_clock.c -o /tmp/picospectre-clock-test
+/tmp/picospectre-clock-test
+python3 firmware/tools/prepare.py --debugprobe /absolute/pinned/debugprobe \
+  --sdk /absolute/pinned/pico-sdk --output build/m1a-source
+cmake -S build/m1a-source -B build/m1a-target -G Ninja \
+  -DPICO_BOARD=picospectre_geek -DPICO_PLATFORM=rp2040 \
+  -DPICO_SDK_PATH=/absolute/pinned/pico-sdk \
+  -DPICO_NO_PICOTOOL=1 -DPICO_SDK_FETCH_FROM_GIT=OFF \
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+cmake --build build/m1a-target --parallel 2
+```
+
+Use a fresh output directory for each preparation. Verify dependency gitlinks
+and any build-relevant nested SDK components against their parent commits.
+Record compiler versions, ELF/BIN/map, warnings and hashes. If UF2 packaging
+is needed for structural inspection only, use the pinned host picotool with
+USB disabled, as in M0. Never flash any output of this slice.
+
+## Deliberate limitations / merge and hardware gates
+
+- Offline-only build: device IDs are invalid zero sentinels, not a VID/PID
+  allocation. The entry point parks before upstream hardware/USB setup.
+  Volatile read retains the downstream source for compile/link inspection;
+  verify linked symbols rather than assuming retained size. Do not treat
+  the offline park as physical safe-state qualification.
+- No actual USB enumeration, DAP command execution or CDC UART bridge is
+  enabled in this slice. The UART TX init is input-only; runtime DTR control
+  is not implemented here.
+- The pure divider policy and protocol boundary reject unrepresentable
+  SWJ requests. The upstream cached clock-delay conversion still needs
+  integration with the exact divider and effective-frequency reporting.
+- Audit/fix USB reset, suspend/unmount, task lifetime (upstream Heap1 versus
+  deletion), endpoint ownership and buffered commands before enabling
+  transport. Upstream PIO FIFO waits and session cancellation need bounded
+  handling. Test unsupported reset/pin commands and malformed packets.
+- No LCD, SD, autobaud, logic capture or voltage measurement activation.
+- A subsequent reviewed runtime slice must remove the offline park only
+  after approved USB identity, source-level lifecycle fixes and tests.
+  Electrical fixture and physical operation need separate owner approval.
+
+M1 remains open. This slice establishes a compile-only board port, not
+completion of P0 or authorization to operate the instrument.
