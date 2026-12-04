@@ -82,3 +82,7 @@ completion of P0 or authorization to operate the instrument.
 ## M1B step 2 checks
 
 Run `cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_pio_wait.c -o /tmp/picospectre-pio-wait-test` and execute the resulting host test. Target compile and review must verify PIO IRQ flag ownership, completion semantics, FIFO timeout, pad release and fault propagation. The one-second bound is per command, not a bound on a complete CMSIS-DAP packet. USB reset/unmount cancellation must be marshalled to the DAP owner in step 5; never call the owner-only teardown concurrently. Offline guard remains mandatory.
+
+## M1B step 3: USB packet boundary
+
+One outstanding CMSIS-DAP transaction replaces the upstream shared rings. USB task owns endpoint submissions; DAP worker uses private request/response copies. Validate received length and worst-case reply before dispatch, reject unsupported compound/atomic commands, match/timestamp flags, JTAG/SWO/vendor extensions and active SWJ pin writes. Advertise one packet. Failed or unexpected transfers latch an endpoint fault until reset. Generation fencing discards old responses, not old target-side effects. Worker deletion, reset/suspend cancellation, watchdog concurrency and packet-wide timing remain blocking step-5 work. No claim of interoperability until native and physical qualification. Run host test with `cc -std=c11 -Wall -Wextra -Werror firmware/tests/test_dap_packet.c -o /tmp/picospectre-dap-packet-test` and execute it.
