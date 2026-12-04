@@ -297,6 +297,13 @@ def prepare(upstream, sdk, output):
               "PICOSPECTRE_CDC_DESCRIPTOR(ITF_NUM_CDC_COM,")
         patch(desc,
               "  /* Hack in CAP_BREAK support */\n  desc_configuration[CONFIG_TOTAL_LEN - TUD_RPI_RESET_DESC_LEN - TUD_CDC_DESC_LEN + 8 + 9 + 5 + 5 + 4 - 1] = 0x6;\n", "")
+        # F-05: RP2040 watchdog and shared heartbeat policy.
+        shutil.copyfile(ROOT / "overlay/fault_policy.h", stage / "include/fault_policy.h")
+        patch(stage / "src/tusb_edpt_handler.h",
+              "bool picospectre_dap_cancelled(void);",
+              "bool picospectre_dap_cancelled(void);\nbool picospectre_dap_watchdog_healthy(void);")
+        patch(stage / "CMakeLists.txt", "        hardware_clocks\n",
+              "        hardware_clocks\n        hardware_watchdog\n")
         # Generated-tree invariants checked before publishing staging output.
         check_review_invariants(stage)
         (stage / "PICOSPECTRE-OFFLINE-ONLY.txt").write_text(

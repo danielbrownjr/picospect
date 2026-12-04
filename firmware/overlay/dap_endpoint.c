@@ -7,6 +7,7 @@
 #include "dap_packet_policy.h"
 #include "pico/critical_section.h"
 #include "session_policy.h"
+#include "fault_policy.h"
 #include "probe.h"
 #include <string.h>
 
@@ -18,6 +19,17 @@ static bool endpoint_fault;
 static uint32_t generation, acknowledged, worker_epoch;
 static uint64_t packet_start;
 static bool executing;
+static bool heartbeat_seen;
+static uint64_t heartbeat_us;
+
+/* USB owner reads DAP progress under the existing cross-core lock.
+ * If the lock itself wedges, USB cannot feed the hardware watchdog. */
+bool picospectre_dap_watchdog_healthy(void) {
+    critical_section_enter_blocking(&lock);
+    bool healthy = ps_watchdog_may_feed(heartbeat_seen, heartbeat_us, time_us_64());
+    critical_section_exit(&lock);
+    return healthy;
+}
 static uint8_t port, out_ep, in_ep;
 static uint8_t rx[PS_PACKET_SIZE], tx[PS_PACKET_SIZE];
 static uint16_t rx_len, tx_len;
@@ -144,6 +156,8 @@ void dap_thread(void *ptr) {
         uint32_t epoch = 0;
         uint16_t n = 0;
         critical_section_enter_blocking(&lock);
+        heartbeat_us = time_us_64();
+        heartbeat_seen = true;
         if (acknowledged != generation) {
             uint32_t retiring = generation;
             critical_section_exit(&lock);

@@ -15,10 +15,33 @@
 #include "bsp/board.h"
 #endif
 #include <string.h>
+#include "hardware/watchdog.h"
+#include "hardware/structs/pads_bank0.h"
+#include "hardware/regs/pads_bank0.h"
+#include "hardware/sync.h"
+#include "fault_policy.h"
 
 TaskHandle_t dap_taskhandle, tud_taskhandle;
 static volatile const bool offline_only = true;
 static bool mounted_seen;
+
+/* Fault path: no RTOS locks, allocator, UART logging or PIO ownership
+ * transfer. Pad output-disable is independent of peripheral mux. A peer
+ * may still be in a GPIO operation, so force a full watchdog reset rather
+ * than claiming the pad writes alone provide permanent containment. */
+static __attribute__((noreturn)) void fatal_reset(void) {
+    (void)save_and_disable_interrupts();
+    for (unsigned pin = 2; pin <= 5; ++pin) {
+        hw_set_bits(&pads_bank0_hw->io[pin], PADS_BANK0_GPIO0_OD_BITS);
+        hw_clear_bits(&pads_bank0_hw->io[pin],
+                      PADS_BANK0_GPIO0_PUE_BITS | PADS_BANK0_GPIO0_PDE_BITS);
+    }
+    /* SDK selects both processors and peripherals for watchdog reset.
+     * Retain the watchdog_enable marker so next boot parks. */
+    watchdog_enable(1, false);
+    hw_set_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_TRIGGER_BITS);
+    for (;;) tight_loop_contents();
+}
 
 static void park(void) {
     const uint pins[] = {2,3,4,5};
@@ -32,7 +55,7 @@ static void park(void) {
 static void usb_thread(void *arg) {
     (void)arg;
     /* USB stack initialization and every task-context USB API share owner. */
-    if (!tusb_init()) park();
+    if (!tusb_init()) fatal_reset();
     for (;;) {
         tud_task_ext(0, false);
         if (mounted_seen && !tud_mounted()) {
@@ -43,28 +66,30 @@ static void usb_thread(void *arg) {
         if (tud_mounted() && !tud_suspended())
             picospectre_dap_usb_service();
         cdc_task();
+        if (picospectre_dap_watchdog_healthy()) watchdog_update();
         vTaskDelay(1);
     }
 }
 int main(void) {
-    if (offline_only) park();
+    if (offline_only || watchdog_enable_caused_reboot()) park();
     bi_decl_config();
     board_init();
     usb_serial_init();
     cdc_uart_init();
     dap_edpt_init();
+    watchdog_enable(PS_WATCHDOG_TIMEOUT_MS, false);
     /* No task can run before the scheduler starts and affinities are set.
      * Allocation failure cannot attach USB. Two persistent workers only. */
     if (xTaskCreate(dap_thread, "DAP", 1024, NULL,
-                    tskIDLE_PRIORITY+1, &dap_taskhandle) != pdPASS) park();
+                    tskIDLE_PRIORITY+1, &dap_taskhandle) != pdPASS) fatal_reset();
     if (xTaskCreate(usb_thread, "USB", 1024, NULL,
-                    tskIDLE_PRIORITY+2, &tud_taskhandle) != pdPASS) park();
+                    tskIDLE_PRIORITY+2, &tud_taskhandle) != pdPASS) fatal_reset();
 #if configNUMBER_OF_CORES > 1
     vTaskCoreAffinitySet(dap_taskhandle, 1u << 1);
     vTaskCoreAffinitySet(tud_taskhandle, 1u << 0);
 #endif
     vTaskStartScheduler();
-    park();
+    fatal_reset();
     return 0;
 }
 void tud_mount_cb(void) {
@@ -107,8 +132,6 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
 void vApplicationTickHook(void) {}
 void vApplicationStackOverflowHook(TaskHandle_t task, char *name) {
     (void)task; (void)name;
-    /* Runtime fault/reset watchdog policy remains a qualification gate.
-     * Do not manipulate DAP-owned hardware from this hook. */
-    panic("transport stack overflow");
+    fatal_reset();
 }
-void vApplicationMallocFailedHook(void) { panic("transport allocation failed"); }
+void vApplicationMallocFailedHook(void) { fatal_reset(); }
