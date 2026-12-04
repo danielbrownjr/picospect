@@ -71,7 +71,7 @@ void tud_mount_cb(void) {
     mounted_seen = true;
     picospectre_cdc_session_reset();
 }
-void tud_unmount_cb(void) {
+void tud_umount_cb(void) {
     mounted_seen = false;
     picospectre_dap_session_stop();
     picospectre_cdc_session_reset();

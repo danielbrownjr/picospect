@@ -51,6 +51,29 @@ def patch(path, old, new):
     path.write_text(replace_once(original, old, new), encoding="utf-8")
 
 
+def check_review_invariants(stage):
+    """Fail closed on regression of reviewed UART/USB ownership controls."""
+    cmake = (stage / "CMakeLists.txt").read_text(encoding="utf-8")
+    for backend in ("uart", "usb"):
+        if cmake.count(f"pico_enable_stdio_{backend}(debugprobe 0)") != 1:
+            raise ValueError(f"stdio {backend} must be disabled")
+    board = (stage / "boards/picospectre_geek.h").read_text(encoding="utf-8")
+    for line in board.splitlines():
+        tokens = line.split()
+        if len(tokens) >= 2 and tokens[0] == "#define" and tokens[1] in (
+                "PICO_DEFAULT_UART", "PICO_DEFAULT_UART_TX_PIN",
+                "PICO_DEFAULT_UART_RX_PIN"):
+            raise ValueError("board must not declare a default stdio UART")
+    main = (stage / "src/main.c").read_text(encoding="utf-8")
+    if "void tud_umount_cb(void)" not in main or "tud_unmount_cb(" in main:
+        raise ValueError("wrong TinyUSB unmount callback")
+    if "static volatile const bool offline_only = true;" not in main:
+        raise ValueError("offline guard missing")
+    desc = (stage / "src/usb_descriptors.c").read_text(encoding="utf-8")
+    if "Hack in CAP_BREAK" in desc:
+        raise ValueError("unsupported CDC break capability")
+
+
 def prepare(upstream, sdk, output):
     upstream = check_pin(upstream, "debugprobe")
     sdk = check_pin(sdk, "pico_sdk")
@@ -238,6 +261,15 @@ def prepare(upstream, sdk, output):
               "#define TIMESTAMP_CLOCK 0U /* timestamp requests not supported in M1 */")
         shutil.copyfile(ROOT / "overlay/session_policy.h",
                         stage / "include/session_policy.h")
+        # F-01: no SDK stdio backend may claim the target UART or USB.
+        patch(stage / "CMakeLists.txt",
+              "pico_set_binary_type(debugprobe copy_to_ram)",
+              "pico_enable_stdio_uart(debugprobe 0)\npico_enable_stdio_usb(debugprobe 0)\n\npico_set_binary_type(debugprobe copy_to_ram)")
+        # I-09: retain TinyUSB's standard line-coding capability, not SEND_BREAK.
+        patch(stage / "src/usb_descriptors.c",
+              "  /* Hack in CAP_BREAK support */\n  desc_configuration[CONFIG_TOTAL_LEN - TUD_RPI_RESET_DESC_LEN - TUD_CDC_DESC_LEN + 8 + 9 + 5 + 5 + 4 - 1] = 0x6;\n", "")
+        # Generated-tree invariants checked before publishing staging output.
+        check_review_invariants(stage)
         (stage / "PICOSPECTRE-OFFLINE-ONLY.txt").write_text(
             "Compile/link inspection only. Invalid USB IDs; no USB startup. "
             "Do not flash or distribute as firmware.\n", encoding="utf-8")

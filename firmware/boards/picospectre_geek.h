@@ -13,9 +13,8 @@ pico_board_cmake_set_default(PICO_FLASH_SIZE_BYTES, (4 * 1024 * 1024))
 #define PICO_FLASH_SPI_CLKDIV 2
 #define PICO_XOSC_HZ 12000000
 
-#define PICO_DEFAULT_UART 1
-#define PICO_DEFAULT_UART_TX_PIN 4
-#define PICO_DEFAULT_UART_RX_PIN 5
+/* UART1 GP4/5 are reserved for the explicit CDC bridge profile.
+ * No SDK default UART: TinyUSB board_init must not claim these pads. */
 #define PICO_DEFAULT_I2C 0
 #define PICO_DEFAULT_I2C_SDA_PIN 28
 #define PICO_DEFAULT_I2C_SCL_PIN 29
