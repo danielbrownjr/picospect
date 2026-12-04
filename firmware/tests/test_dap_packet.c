@@ -23,5 +23,11 @@ int main(void) {
     assert(ps_dap_packet_valid(p,11));
     p[0]=0x7f; assert(!ps_dap_packet_valid(p,64));
     p[0]=0x10; p[2]=1; assert(!ps_dap_packet_valid(p,7));
+    p[0]=0x07; assert(ps_dap_no_reply(p,1));
+    assert(ps_dap_no_reply(p,64)); assert(!ps_dap_no_reply(p,0));
+    assert(!ps_dap_no_reply(p,65)); assert(!ps_dap_no_reply(0,1));
+    p[0]=0x10; p[2]=0; p[3]=p[4]=p[5]=p[6]=0;
+    assert(ps_dap_packet_valid(p,7));
+    p[6]=1; assert(!ps_dap_packet_valid(p,7));
     return 0;
 }

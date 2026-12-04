@@ -5,7 +5,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 for source in "$root"/firmware/tests/test_*.c; do
     name=$(basename "$source" .c)
-    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$source" -o "$scratch/$name"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$root/firmware/tests/stubs" "$source" -o "$scratch/$name"
     "$scratch/$name"
     printf '%s PASS\n' "$name"
 done

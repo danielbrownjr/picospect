@@ -5,6 +5,11 @@
 #include <stdint.h>
 
 #define PS_PACKET_SIZE 64u
+/* TransferAbort is a no-reply command. With one outstanding transaction
+ * it is consumed between transactions, not an out-of-band interrupt. */
+static inline bool ps_dap_no_reply(const uint8_t *p, size_t n) {
+    return p && n && n <= PS_PACKET_SIZE && p[0] == 0x07u;
+}
 /* Conservative M1 command subset. No compound commands, SWO, JTAG,
  * match, timestamp, arbitrary pin manipulation or vendor extensions.
  * Validate actual USB length and worst-case response before dispatch.
@@ -38,8 +43,9 @@ static inline bool ps_dap_packet_valid(const uint8_t *p, size_t n) {
             : count <= (n - 5u) / 4u);
     case 0x08: return n >= 6 && p[1] == 0;
     case 0x09: return n >= 3;
-    case 0x0a: return true; /* unsupported target reset, handled upstream */
-    case 0x10: return n >= 7 && p[2] == 0; /* read-only pin query */
+    case 0x0a: return true; /* explicit unsupported-reset response */
+    case 0x10: return n >= 7 && p[2] == 0 &&
+        !(p[3] | p[4] | p[5] | p[6]); /* immediate read-only query */
     case 0x11: return n >= 5;
     case 0x12: return n >= 2 && n >= 2u + ((p[1] ? p[1] : 256u) + 7u)/8u;
     case 0x13: return n >= 2 && !(p[1] & 0xf8u);

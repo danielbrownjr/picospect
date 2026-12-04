@@ -148,11 +148,10 @@ bool dap_edpt_xfer_cb(uint8_t rhport, uint8_t ep, xfer_result_t result, uint32_t
     critical_section_exit(&lock);
     return accepted;
 }
-void dap_thread(void *ptr) {
-    (void)ptr;
-    uint8_t request[PS_PACKET_SIZE], response[PS_PACKET_SIZE];
-    DAP_Setup();
-    for (;;) {
+/* Single worker iteration; production thread and deterministic host test
+ * exercise the same implementation. No USB calls from this owner. */
+static bool dap_worker_step(void) {
+        uint8_t request[PS_PACKET_SIZE], response[PS_PACKET_SIZE];
         uint32_t epoch = 0;
         uint16_t n = 0;
         critical_section_enter_blocking(&lock);
@@ -166,7 +165,7 @@ void dap_thread(void *ptr) {
             critical_section_enter_blocking(&lock);
             acknowledged = retiring;
             critical_section_exit(&lock);
-            continue;
+            return true;
         }
         if (opened && !endpoint_fault && request_ready && !worker_busy) {
             n = rx_len; epoch = generation;
@@ -176,12 +175,25 @@ void dap_thread(void *ptr) {
             executing = true; worker_epoch = epoch; packet_start = time_us_64();
         }
         critical_section_exit(&lock);
-        if (!n) { vTaskDelay(1); continue; }
+        if (!n) return false;
+        if (ps_dap_no_reply(request, n)) {
+            critical_section_enter_blocking(&lock);
+            executing = worker_busy = false;
+            critical_section_exit(&lock);
+            return true;
+        }
         memset(response, 0, sizeof(response));
         uint32_t len = 1;
         response[0] = ID_DAP_Invalid;
         if (ps_dap_packet_valid(request, n)) {
-            len = DAP_ExecuteCommand(request, response) & 0xffffu;
+            if (request[0] == ID_DAP_ResetTarget) {
+                response[0] = ID_DAP_ResetTarget;
+                response[1] = DAP_ERROR;
+                response[2] = 0; /* no physical reset performed */
+                len = 3;
+            } else {
+                len = DAP_ExecuteCommand(request, response) & 0xffffu;
+            }
             if (!len || len > sizeof(response)) {
                 response[0] = ID_DAP_Invalid; len = 1;
             }
@@ -198,6 +210,14 @@ void dap_thread(void *ptr) {
             memcpy(tx, response, len); tx_len = (uint16_t)len; response_ready = true;
         }
         critical_section_exit(&lock);
+        return true;
+}
+
+void dap_thread(void *ptr) {
+    (void)ptr;
+    DAP_Setup();
+    for (;;) {
+        if (!dap_worker_step()) vTaskDelay(1);
     }
 }
 

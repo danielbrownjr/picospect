@@ -304,6 +304,24 @@ def prepare(upstream, sdk, output):
               "bool picospectre_dap_cancelled(void);\nbool picospectre_dap_watchdog_healthy(void);")
         patch(stage / "CMakeLists.txt", "        hardware_clocks\n",
               "        hardware_clocks\n        hardware_watchdog\n")
+        # F-08: patch only SWD transfer cursor accounting (JTAG disabled).
+        dap_source = stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c"
+        dap_text = dap_source.read_text(encoding="utf-8")
+        begin = dap_text.index("static uint32_t DAP_SWD_Transfer(")
+        end = dap_text.index("// Process JTAG Transfer command", begin)
+        swd = replace_once(dap_text[begin:end],
+                           "  for (; request_count != 0U; request_count--) {\n    // Process canceled requests\n    request_value = *request++;\n    if ((request_value & DAP_TRANSFER_RnW) != 0U) {\n      // Read register\n      if ((request_value & DAP_TRANSFER_MATCH_VALUE) != 0U) {\n        // Read with value match\n        request += 4;\n      }\n    } else {\n      // Write register\n      request += 4;\n    }\n  }\n", "  /* Recompute consumed length from the validated original request, not\n   * the partially advanced cursor after an early SWD error. Compound\n   * commands are disabled; all dispatched transfer records are validated. */\n  request = request_head + 2;\n  request_count = request_head[1];\n  for (; request_count != 0U; request_count--) {\n    request_value = *request++;\n    if ((request_value & DAP_TRANSFER_RnW) == 0U ||\n        (request_value & DAP_TRANSFER_MATCH_VALUE) != 0U) {\n      request += 4;\n    }\n  }\n")
+        dap_source.write_text(dap_text[:begin] + swd + dap_text[end:], encoding="utf-8")
+        # Read actual SWD pad levels, never pretend an absent nRESET is asserted.
+        patch(stage / "include/DAP_config.h",
+              "PIN_SWCLK_TCK_IN  (void) {\n  return (0U);",
+              "PIN_SWCLK_TCK_IN  (void) {\n  return gpio_get(PROBE_PIN_SWCLK);")
+        patch(stage / "include/DAP_config.h",
+              "PIN_SWDIO_TMS_IN  (void) {\n  return (0U);",
+              "PIN_SWDIO_TMS_IN  (void) {\n  return gpio_get(PROBE_PIN_SWDIO);")
+        patch(stage / "include/DAP_config.h",
+              "  return probe_reset_level();\n#else\n  return (0U);",
+              "  return probe_reset_level();\n#else\n  return (1U); /* absent reset: logical deasserted, not measured */")
         # Generated-tree invariants checked before publishing staging output.
         check_review_invariants(stage)
         (stage / "PICOSPECTRE-OFFLINE-ONLY.txt").write_text(
