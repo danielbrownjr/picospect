@@ -53,6 +53,10 @@ def patch(path, old, new):
 
 
 CDC_ACM_CAPABILITY = "CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT, 0x02,"
+USB_RESET_MODES = {
+    "PICO_USB_RESET_SUPPORT_RESET_TO_FLASH_BOOT": "0",
+    "PICO_USB_RESET_SUPPORT_RESET_TO_BOOTSEL": "1",
+}
 
 
 def cdc_descriptor_template(header):
@@ -81,6 +85,15 @@ def check_review_invariants(stage):
     default_uart = r"\bPICO_DEFAULT_UART(?:_TX_PIN|_RX_PIN)?\b"
     if re.search(default_uart, cmake):
         raise ValueError("CMake must not define a default stdio UART")
+    reset_definitions = re.findall(
+        r"^\s*target_compile_definitions\s*\(debugprobe\s+PRIVATE\b([^)]*)\)",
+        cmake, re.MULTILINE | re.IGNORECASE)
+    for macro, value in USB_RESET_MODES.items():
+        definition = rf"^[ \t]*{macro}={value}[ \t]*$"
+        if (len(re.findall(rf"\b{macro}\b", cmake)) != 1
+                or not any(re.search(definition, block, re.MULTILINE)
+                           for block in reset_definitions)):
+            raise ValueError(f"USB reset requires exactly one {macro}={value}")
     board = (stage / "boards/picospectre_geek.h").read_text(encoding="utf-8")
     if re.search(r"^\s*#\s*define\s+" + default_uart, board, re.MULTILINE):
         raise ValueError("board must not declare a default stdio UART")
@@ -299,6 +312,15 @@ def prepare(upstream, sdk, output):
               "  /* Hack in CAP_BREAK support */\n  desc_configuration[CONFIG_TOTAL_LEN - TUD_RPI_RESET_DESC_LEN - TUD_CDC_DESC_LEN + 8 + 9 + 5 + 5 + 4 - 1] = 0x6;\n", "")
         # F-05: RP2040 watchdog and shared heartbeat policy.
         shutil.copyfile(ROOT / "overlay/fault_policy.h", stage / "include/fault_policy.h")
+        shutil.copyfile(ROOT / "overlay/fault_entry.S", stage / "src/fault_entry.S")
+        patch(stage / "CMakeLists.txt", "        src/main.c\n",
+              "        src/main.c\n        src/fault_entry.S\n")
+        # S-01/S-02: set the policy on the target that compiles the SDK sources.
+        patch(stage / "CMakeLists.txt", "    PICO_ENABLE_USB_RESET_VIA_VENDOR_INTERFACE=1\n",
+              "    PICO_ENABLE_USB_RESET_VIA_VENDOR_INTERFACE=1\n" +
+              "".join(f"    {macro}={value}\n" for macro, value in USB_RESET_MODES.items()) +
+              "    PICO_PANIC_FUNCTION=picospectre_panic\n"
+              "    PICO_PANIC_FUNCTION_DOES_NOT_RETURN=1\n")
         patch(stage / "src/tusb_edpt_handler.h",
               "bool picospectre_dap_cancelled(void);",
               "bool picospectre_dap_cancelled(void);\nbool picospectre_dap_watchdog_healthy(void);")

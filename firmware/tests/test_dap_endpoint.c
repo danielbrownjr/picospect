@@ -9,7 +9,7 @@ static unsigned held, submits, opens, executions, cancels, setups;
 static uint8_t submitted_ep, *submitted_buf;
 static uint16_t submitted_len;
 static bool fail_submit, reset_during_execute, timeout_during_execute;
-static bool in_worker;
+static bool in_worker, reset_during_retirement;
 uint64_t time_us_64(void) { return now; }
 void critical_section_init(critical_section_t *c) { c->held=0; }
 void critical_section_enter_blocking(critical_section_t *c) {
@@ -28,7 +28,16 @@ bool usbd_edpt_xfer(uint8_t p,uint8_t e,uint8_t *buf,uint16_t n) {
     return !fail_submit;
 }
 void DAP_Setup(void) { assert(!held && in_worker); ++setups; }
-void probe_cancel(void) { assert(!held && in_worker); ++cancels; }
+void probe_cancel(void) {
+    assert(!held && in_worker);
+    ++cancels;
+    if (reset_during_retirement) {
+        reset_during_retirement = false;
+        in_worker = false;
+        dap_edpt_reset(0);
+        in_worker = true;
+    }
+}
 void vTaskDelay(unsigned n) { (void)n; assert(0); }
 uint32_t DAP_ExecuteCommand(const uint8_t *r,uint8_t *s) {
     assert(!held && in_worker); ++executions;
@@ -112,5 +121,22 @@ int main(void) {
     start_session(); receive(info,2); assert(step()); service();
     assert(!dap_edpt_xfer_cb(0,0x85,XFER_RESULT_SUCCESS,1)); assert(step());
     assert(endpoint_fault); assert(cancels>0 && setups>0 && opens>0);
+
+    /* A second USB reset during worker retirement invalidates its ack. */
+    start_session();
+    receive(info, 2);
+    assert(step() && response_ready);
+    dap_edpt_reset(0);
+    open_itf();
+    reset_during_retirement = true;
+    before = submits;
+    unsigned retired = cancels;
+    assert(step() && !reset_during_retirement);
+    open_itf();
+    service();
+    assert(submits == before && !response_ready && cancels == retired + 1);
+    assert(step() && cancels == retired + 2);
+    service();
+    assert(submits == before + 1 && submitted_ep == 4 && !response_ready);
     return 0;
 }

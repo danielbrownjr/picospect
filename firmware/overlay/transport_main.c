@@ -29,7 +29,8 @@ static bool mounted_seen;
  * transfer. Pad output-disable is independent of peripheral mux. A peer
  * may still be in a GPIO operation, so force a full watchdog reset rather
  * than claiming the pad writes alone provide permanent containment. */
-static __attribute__((noreturn)) void fatal_reset(void) {
+/* Also entered by fault_entry.S after switching to the emergency stack. */
+__attribute__((noreturn)) void fatal_reset(void) {
     (void)save_and_disable_interrupts();
     for (unsigned pin = 2; pin <= 5; ++pin) {
         hw_set_bits(&pads_bank0_hw->io[pin], PADS_BANK0_GPIO0_OD_BITS);

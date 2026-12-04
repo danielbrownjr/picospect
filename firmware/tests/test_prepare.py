@@ -24,6 +24,11 @@ class ReviewInvariantTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.cmake = "pico_enable_stdio_uart(debugprobe 0)\npico_enable_stdio_usb(debugprobe 0)\n"
+        self.cmake += (
+            "target_compile_definitions(debugprobe PRIVATE\n"
+            "    PICO_USB_RESET_SUPPORT_RESET_TO_FLASH_BOOT=0\n"
+            "    PICO_USB_RESET_SUPPORT_RESET_TO_BOOTSEL=1\n)\n"
+        )
         self.descriptor = (
             "CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT, 0x02,\n"
             "uint8_t const desc_configuration[] = {\n"
@@ -66,6 +71,22 @@ class ReviewInvariantTests(unittest.TestCase):
         self.write("src/usb_descriptors.c", self.descriptor.replace("0x02", "0x06"))
         with self.assertRaisesRegex(ValueError, "CDC ACM descriptor"):
             prepare.check_review_invariants(self.root)
+
+    def test_unsafe_usb_reset_modes_are_rejected(self):
+        flash = "PICO_USB_RESET_SUPPORT_RESET_TO_FLASH_BOOT"
+        bootsel = "PICO_USB_RESET_SUPPORT_RESET_TO_BOOTSEL"
+        for macro, replacement in (
+            (flash, self.cmake.replace(f"{flash}=0", f"{flash}=1")),
+            (flash, self.cmake.replace(f"{flash}=0", "")),
+            (flash, self.cmake.replace(f"{flash}=0", f"# {flash}=0")),
+            (flash, self.cmake.replace("definitions(debugprobe", "definitions(other")),
+            (flash, self.cmake + f"target_compile_definitions(debugprobe PRIVATE {flash}=1)\n"),
+            (bootsel, self.cmake.replace(f"{bootsel}=1", f"{bootsel}=0")),
+        ):
+            with self.subTest(macro=macro, cmake=replacement):
+                self.write("CMakeLists.txt", replacement)
+                with self.assertRaisesRegex(ValueError, macro):
+                    prepare.check_review_invariants(self.root)
 
 
 if __name__ == "__main__":
