@@ -59,9 +59,12 @@ USB disabled, as in M0. Never flash any output of this slice.
 - No actual USB enumeration, DAP command execution or CDC UART bridge is
   enabled in this slice. The UART TX init is input-only; runtime DTR control
   is not implemented here.
-- The pure divider policy and protocol boundary reject unrepresentable
-  SWJ requests. The upstream cached clock-delay conversion still needs
-  integration with the exact divider and effective-frequency reporting.
+- The SWJ clock handler uses unsigned Hz directly and validates the divider.
+  Accepted requests persist across disconnect and reconnect; invalid requests
+  leave the prior clock unchanged. The PIO divider is updated after draining
+  pending commands. A nominal effective-Hz accessor is provided for later
+  diagnostics. Fixed system clock is required. The upstream unbounded idle
+  wait remains an explicit M1B step 2 blocker; no runtime qualification yet.
 - Audit/fix USB reset, suspend/unmount, task lifetime (upstream Heap1 versus
   deletion), endpoint ownership and buffered commands before enabling
   transport. Upstream PIO FIFO waits and session cancellation need bounded

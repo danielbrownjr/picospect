@@ -127,16 +127,34 @@ def prepare(upstream, sdk, output):
               "    gpio_disable_pulls(PROBE_UART_TX);")
         patch(stage / "src/cdc_uart.c",
               "    gpio_set_pulls(PROBE_UART_TX, 1, 0);\n", "")
-        # Reject non-representable SWJ clocks at the protocol boundary.
-        dap = stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c"
-        patch(dap, "static uint32_t DAP_SWJ_Clock(const uint8_t *request, uint8_t *response) {",
-              '#include "clock_policy.h"\n'
-              "static uint32_t DAP_SWJ_Clock(const uint8_t *request, uint8_t *response) {")
-        patch(dap, "  if (clock == 0U) {",
-              "  uint16_t divider;\n"
-              "  if (!picospectre_clock_divider(CPU_CLOCK, clock, &divider)) {")
-        # The upstream clock-delay conversion is still used for PIO transfers.
-        # Do not claim exact effective SWCLK policy until integrated and tested.
+        # Apply direct Hz clock integration to pinned upstream.
+        patch(stage / "src/probe.c",
+              "#include \"probe.h\"",
+              "#include \"probe.h\"\n#include \"clock_policy.h\"")
+        patch(stage / "src/probe.c",
+              "void probe_set_swclk_freq(uint freq_khz) {\n        uint clk_sys_freq_khz = clock_get_hz(clk_sys) / 1000;\n        probe_info(\"Set swclk freq %dKHz sysclk %dkHz\\n\", freq_khz, clk_sys_freq_khz);\n        // Round up (otherwise fast swclks get faster)\n        uint32_t divider = (((clk_sys_freq_khz + freq_khz - 1)/ freq_khz) + 3) / 4;\n        if (divider == 0)\n            divider = 1;\n        if (divider > 65535)\n            divider = 65535;\n\n        pio_sm_set_clkdiv_int_frac(pio0, PROBE_SM, divider, 0);\n}\n",
+              "/* One owner: the DAP worker. Retain requested Hz while disconnected.\n * The fixed system clock is a prerequisite; no runtime clock scaling. */\nstatic uint32_t requested_swclk_hz = 1000000u;\nstatic uint16_t swclk_divider;\nstatic void probe_wait_idle(void);\n\nbool probe_set_swclk_hz(uint32_t hz) {\n    uint16_t div;\n    if (!picospectre_clock_divider(clock_get_hz(clk_sys), hz, &div))\n        return false;\n    if (probe.initted && div != swclk_divider) {\n        /* Drain queued commands before changing their timing. */\n        probe_wait_idle();\n        pio_sm_set_clkdiv_int_frac(pio0, PROBE_SM, div, 0);\n        swclk_divider = div;\n    }\n    requested_swclk_hz = hz;\n    return true;\n}\n\nuint32_t probe_get_swclk_hz(void) {\n    return probe.initted && swclk_divider\n        ? clock_get_hz(clk_sys) / (4u * swclk_divider) : 0u;\n}\n")
+        patch(stage / "src/probe.c",
+              "        // Set up divisor\n        probe_set_swclk_freq(1000);",
+              "        // Apply the last accepted request, including one made before Connect.\n        uint16_t div;\n        if (!picospectre_clock_divider(clock_get_hz(clk_sys),\n                                      requested_swclk_hz, &div)) {\n            pio_remove_program(pio0, &probe_program, probe.offset);\n            probe_gpio_deinit();\n            return;\n        }\n        pio_sm_set_clkdiv_int_frac(pio0, PROBE_SM, div, 0);\n        swclk_divider = div;")
+        patch(stage / "src/probe.h",
+              "void probe_set_swclk_freq(uint freq_khz);",
+              "bool probe_set_swclk_hz(uint32_t hz);\nuint32_t probe_get_swclk_hz(void);")
+        patch(stage / "src/sw_dp_pio.c",
+              "/* Slight hack - we're not bitbashing so we need to set baudrate off the DAP's delay cycles.\n * Ideally we don't want calls to udiv everywhere... */\n#define MAKE_KHZ(x) (CPU_CLOCK / (2000 * ((x) + 1)))\nvolatile uint32_t cached_delay = 0;\n\n",
+              "/* Clock is set directly in Hz by DAP_SWJ_Clock. */\n\n")
+        patch(stage / "include/DAP_config.h",
+              "extern volatile uint32_t cached_delay;\n__STATIC_INLINE void PORT_SWD_SETUP (void) {\n  probe_init();\n  cached_delay = 0;\n}",
+              "__STATIC_INLINE void PORT_SWD_SETUP (void) {\n  probe_init();\n}")
+        patch(stage / "CMSIS_DAP/CMSIS/DAP/Firmware/Source/DAP.c",
+              "static uint32_t DAP_SWJ_Clock(const uint8_t *request, uint8_t *response) {\n#if ((DAP_SWD != 0) || (DAP_JTAG != 0))\n  uint32_t clock;\n  uint32_t delay;\n\n  clock = (uint32_t)(*(request+0) <<  0) |\n          (uint32_t)(*(request+1) <<  8) |\n          (uint32_t)(*(request+2) << 16) |\n          (uint32_t)(*(request+3) << 24);\n\n  if (clock == 0U) {\n    *response = DAP_ERROR;\n    return ((4U << 16) | 1U);\n  }\n\n  if (clock >= MAX_SWJ_CLOCK(DELAY_FAST_CYCLES)) {\n    DAP_Data.fast_clock  = 1U;\n    DAP_Data.clock_delay = 1U;\n  } else {\n    DAP_Data.fast_clock  = 0U;\n\n    delay = ((CPU_CLOCK/2U) + (clock - 1U)) / clock;\n    if (delay > IO_PORT_WRITE_CYCLES) {\n      delay -= IO_PORT_WRITE_CYCLES;\n      delay  = (delay + (DELAY_SLOW_CYCLES - 1U)) / DELAY_SLOW_CYCLES;\n    } else {\n      delay  = 1U;\n    }\n\n    DAP_Data.clock_delay = delay;\n  }\n\n  *response = DAP_OK;\n#else\n  *response = DAP_ERROR;\n#endif\n\n  return ((4U << 16) | 1U);\n}\n\n\n",
+              "static uint32_t DAP_SWJ_Clock(const uint8_t *request, uint8_t *response) {\n  uint32_t clock = (uint32_t)request[0] |\n                   ((uint32_t)request[1] << 8) |\n                   ((uint32_t)request[2] << 16) |\n                   ((uint32_t)request[3] << 24);\n  *response = probe_set_swclk_hz(clock) ? DAP_OK : DAP_ERROR;\n  return ((4U << 16) | 1U);\n}\n\n\n")
+        path = stage / "src/sw_dp_pio.c"
+        text = path.read_text(encoding="utf-8")
+        old = "  if (DAP_Data.clock_delay != cached_delay) {\n    probe_set_swclk_freq(MAKE_KHZ(DAP_Data.clock_delay));\n    cached_delay = DAP_Data.clock_delay;\n  }\n"
+        if text.count(old) != 3:
+            raise ValueError("expected three legacy clock cache sites")
+        path.write_text(text.replace(old, ""), encoding="utf-8")
         (stage / "PICOSPECTRE-OFFLINE-ONLY.txt").write_text(
             "Compile/link inspection only. Invalid USB IDs; no USB startup. "
             "Do not flash or distribute as firmware.\n", encoding="utf-8")

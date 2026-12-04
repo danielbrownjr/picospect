@@ -20,5 +20,9 @@ int main(void) {
         assert(picospectre_clock_divider(125000000, hz, &div));
         assert((uint64_t)div * 4u * hz >= 125000000u);
     }
+    /* UINT32_MAX byte decoding and frequency bounds must not wrap. */
+    assert(!picospectre_clock_divider(125000000, UINT32_MAX, &div));
+    assert(picospectre_clock_divider(UINT32_MAX, 1000000, &div));
+    assert(div == 1074);
     return 0;
 }
