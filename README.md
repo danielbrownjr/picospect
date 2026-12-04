@@ -24,4 +24,4 @@ See [roadmap](docs/roadmap.md), [engineering constraints](docs/engineering.md) a
 
 ## Licensing
 
-An open-source release is intended. License selection and upstream compatibility remain M0 deliverables; no third-party firmware is included and no license grant is implied by this notice.
+Original Picospectre contributions are licensed under the [GNU Affero General Public License, version 3 or any later version (AGPL-3.0-or-later)](LICENSE). Third-party materials retain their applicable licenses and copyright notices; see [third-party provenance](docs/third-party-provenance.md). Firmware redistribution requires corresponding source and applicable notices. The license is not a grant of USB identifiers, trademark rights, or hardware qualification.

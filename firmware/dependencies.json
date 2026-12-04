@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "debugprobe": {
+    "url": "https://github.com/raspberrypi/debugprobe",
+    "commit": "262f9625d75a2bad8d76cc228ee5e21ca3a64d3a"
+  },
+  "pico_sdk": {
+    "url": "https://github.com/raspberrypi/pico-sdk",
+    "commit": "98a542c1a62fb549ffb5d66a3e5892b06276b670"
+  },
+  "tinyusb": {
+    "url": "https://github.com/hathach/tinyusb",
+    "commit": "86ad6e56c1700e85f1c5678607a762cfe3aa2f47",
+    "path": "lib/tinyusb"
+  },
+  "freertos": {
+    "url": "https://github.com/FreeRTOS/FreeRTOS-Kernel",
+    "commit": "682f0515c984da0ef283b12e99791e5ab7b41034",
+    "path": "freertos"
+  },
+  "picotool": {
+    "url": "https://github.com/raspberrypi/picotool",
+    "commit": "6f6458d792b93685a11423b244a585eaa99eafcf"
+  }
+}
